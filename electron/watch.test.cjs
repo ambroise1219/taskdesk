@@ -166,3 +166,164 @@ test('createWatcher: poke() during an in-flight read does not spawn duplicate po
   w.stop();
   assert.equal(activeTimers.size, 0);
 });
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((r, j) => { resolve = r; reject = j; });
+  return { promise, resolve, reject };
+}
+
+function watcherFixture(fetchImpl, publish = () => {}) {
+  const timers = new Map();
+  const reads = [];
+  const logs = [];
+  let next = 0;
+  const w = W.createWatcher({
+    base: 'https://a.example.com', fetchImpl,
+    onRead: (r) => { reads.push(r); publish(r); },
+    log: (line) => logs.push(line),
+    setTimer: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
+    clearTimer: (id) => timers.delete(id),
+  });
+  const tick = () => {
+    assert.equal(timers.size, 1);
+    const [[id, timer]] = timers;
+    timers.delete(id);
+    return timer.fn();
+  };
+  return { w, timers, reads, logs, tick };
+}
+
+const identity = { multiplayer: false };
+const attention = { id: 'a', title: 'A', status: 'input', pending: 'ask', asking: true };
+const response = (body) => ({ ok: true, status: 200, headers: new Headers(), json: async () => body });
+
+test('createWatcher: stop before the first read is permanent', () => {
+  const f = watcherFixture(() => assert.fail('no fetch after stop'));
+  f.w.start();
+  f.w.stop();
+  f.w.stop();
+  f.w.start();
+  f.w.poke();
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.reads, []);
+});
+
+for (const stage of ['identity fetch', 'identity body', 'tasks fetch', 'tasks body', 'tasks 304']) {
+  test(`createWatcher: stop during ${stage} does not publish or start another read`, async () => {
+    const entered = deferred();
+    const pending = deferred();
+    const firstRead = stage.startsWith('identity');
+    let taskFetches = 0;
+    let lateBodyReads = 0;
+    const lateResponse = (body) => ({ ...response(body), json: async () => { lateBodyReads++; return body; } });
+    const f = watcherFixture(async (u) => {
+      if (u.endsWith('/api/me')) {
+        if (stage === 'identity fetch') { entered.resolve(); return pending.promise; }
+        if (stage === 'identity body') return { ...response(identity), json: () => { entered.resolve(); return pending.promise; } };
+        return response(identity);
+      }
+      taskFetches++;
+      if (firstRead) return response([attention]);
+      if (taskFetches === 1) return response(stage === 'tasks 304' ? [attention] : []);
+      if (stage === 'tasks body') return { ...response([]), json: () => { entered.resolve(); return pending.promise; } };
+      entered.resolve();
+      return pending.promise;
+    });
+    f.w.start();
+    if (!firstRead) await f.tick();
+    const read = f.tick();
+    await entered.promise;
+    f.w.stop();
+    f.w.poke();
+    if (stage === 'identity fetch') pending.resolve(lateResponse(identity));
+    else if (stage === 'identity body') pending.resolve(identity);
+    else if (stage === 'tasks fetch') pending.resolve(lateResponse([attention]));
+    else if (stage === 'tasks 304') pending.resolve({ ...lateResponse(null), ok: false, status: 304 });
+    else pending.resolve([attention]);
+    await read;
+    assert.equal(f.timers.size, 0);
+    assert.equal(lateBodyReads, 0, 'a response arriving after stop must not have its body consumed');
+    assert.equal(taskFetches, firstRead ? 0 : 2);
+    assert.deepEqual(f.reads, firstRead ? [] : [{ count: stage === 'tasks 304' ? 1 : 0, fresh: [] }]);
+  });
+}
+
+test('createWatcher: a stopped read that rejects does not publish or reschedule', async () => {
+  const entered = deferred();
+  const pending = deferred();
+  const f = watcherFixture(async (u) => {
+    if (u.endsWith('/api/me')) return response(identity);
+    entered.resolve();
+    return pending.promise;
+  });
+  f.w.start();
+  const read = f.tick();
+  await entered.promise;
+  f.w.poke();
+  f.w.stop();
+  pending.reject(new Error('late failure'));
+  await read;
+  assert.deepEqual(f.reads, []);
+  assert.equal(f.timers.size, 0);
+});
+
+for (const replace of [false, true]) {
+  test(`createWatcher: a retired watcher cannot ${replace ? 'overwrite its replacement' : 'restore a cleared count'}`, async () => {
+    const entered = deferred();
+    const pending = deferred();
+    const counts = new Map();
+    const fresh = [];
+    const publish = (r) => { counts.set('b', r.count); fresh.push(...r.fresh); };
+    let taskFetches = 0;
+    const old = watcherFixture(async (u) => {
+      if (u.endsWith('/api/me')) return response(identity);
+      if (++taskFetches === 1) return response([]);
+      entered.resolve();
+      return pending.promise;
+    }, publish);
+    const servers = [{ id: 'a' }, { id: 'b' }];
+    assert.deepEqual(W.watchPlan(servers, 'a').map((e) => e.id), ['b']);
+    old.w.start();
+    await old.tick();
+    const read = old.tick();
+    await entered.promise;
+    assert.deepEqual(W.watchPlan(servers, 'b').map((e) => e.id), ['a']);
+    old.w.stop();
+    counts.delete('b');
+    const replacement = replace ? watcherFixture(async (u) => response(u.endsWith('/api/me') ? identity : []), publish) : null;
+    if (replacement) {
+      replacement.w.start();
+      await replacement.tick();
+    }
+    pending.resolve(response([attention]));
+    await read;
+    assert.equal(counts.get('b'), replace ? 0 : undefined);
+    assert.deepEqual(fresh, []);
+    assert.equal(old.timers.size, 0);
+    if (replacement) {
+      assert.equal(replacement.timers.size, 1);
+      replacement.w.stop();
+    }
+  });
+}
+
+test('createWatcher: active failures back off and success restores normal cadence', async () => {
+  let taskFetches = 0;
+  const f = watcherFixture(async (u) => {
+    if (u.endsWith('/api/me')) return response(identity);
+    if (++taskFetches <= 2) throw new Error('active failure');
+    return response([attention]);
+  });
+  f.w.start();
+  await f.tick();
+  assert.equal([...f.timers.values()][0].ms, 120_000);
+  await f.tick();
+  assert.equal([...f.timers.values()][0].ms, 240_000);
+  assert.equal(f.logs.length, 1);
+  assert.deepEqual(f.reads, []);
+  await f.tick();
+  assert.equal([...f.timers.values()][0].ms, 60_000);
+  assert.deepEqual(f.reads, [{ count: 1, fresh: [] }]);
+  f.w.stop();
+});
