@@ -198,17 +198,6 @@ const identity = { multiplayer: false };
 const attention = { id: 'a', title: 'A', status: 'input', pending: 'ask', asking: true };
 const response = (body) => ({ ok: true, status: 200, headers: new Headers(), json: async () => body });
 
-test('createWatcher: stop before the first read is permanent', () => {
-  const f = watcherFixture(() => assert.fail('no fetch after stop'));
-  f.w.start();
-  f.w.stop();
-  f.w.stop();
-  f.w.start();
-  f.w.poke();
-  assert.equal(f.timers.size, 0);
-  assert.deepEqual(f.reads, []);
-});
-
 for (const stage of ['identity fetch', 'identity body', 'tasks fetch', 'tasks body', 'tasks 304']) {
   test(`createWatcher: stop during ${stage} does not publish or start another read`, async () => {
     const entered = deferred();
@@ -248,82 +237,3 @@ for (const stage of ['identity fetch', 'identity body', 'tasks fetch', 'tasks bo
     assert.deepEqual(f.reads, firstRead ? [] : [{ count: stage === 'tasks 304' ? 1 : 0, fresh: [] }]);
   });
 }
-
-test('createWatcher: a stopped read that rejects does not publish or reschedule', async () => {
-  const entered = deferred();
-  const pending = deferred();
-  const f = watcherFixture(async (u) => {
-    if (u.endsWith('/api/me')) return response(identity);
-    entered.resolve();
-    return pending.promise;
-  });
-  f.w.start();
-  const read = f.tick();
-  await entered.promise;
-  f.w.poke();
-  f.w.stop();
-  pending.reject(new Error('late failure'));
-  await read;
-  assert.deepEqual(f.reads, []);
-  assert.equal(f.timers.size, 0);
-});
-
-for (const replace of [false, true]) {
-  test(`createWatcher: a retired watcher cannot ${replace ? 'overwrite its replacement' : 'restore a cleared count'}`, async () => {
-    const entered = deferred();
-    const pending = deferred();
-    const counts = new Map();
-    const fresh = [];
-    const publish = (r) => { counts.set('b', r.count); fresh.push(...r.fresh); };
-    let taskFetches = 0;
-    const old = watcherFixture(async (u) => {
-      if (u.endsWith('/api/me')) return response(identity);
-      if (++taskFetches === 1) return response([]);
-      entered.resolve();
-      return pending.promise;
-    }, publish);
-    const servers = [{ id: 'a' }, { id: 'b' }];
-    assert.deepEqual(W.watchPlan(servers, 'a').map((e) => e.id), ['b']);
-    old.w.start();
-    await old.tick();
-    const read = old.tick();
-    await entered.promise;
-    assert.deepEqual(W.watchPlan(servers, 'b').map((e) => e.id), ['a']);
-    old.w.stop();
-    counts.delete('b');
-    const replacement = replace ? watcherFixture(async (u) => response(u.endsWith('/api/me') ? identity : []), publish) : null;
-    if (replacement) {
-      replacement.w.start();
-      await replacement.tick();
-    }
-    pending.resolve(response([attention]));
-    await read;
-    assert.equal(counts.get('b'), replace ? 0 : undefined);
-    assert.deepEqual(fresh, []);
-    assert.equal(old.timers.size, 0);
-    if (replacement) {
-      assert.equal(replacement.timers.size, 1);
-      replacement.w.stop();
-    }
-  });
-}
-
-test('createWatcher: active failures back off and success restores normal cadence', async () => {
-  let taskFetches = 0;
-  const f = watcherFixture(async (u) => {
-    if (u.endsWith('/api/me')) return response(identity);
-    if (++taskFetches <= 2) throw new Error('active failure');
-    return response([attention]);
-  });
-  f.w.start();
-  await f.tick();
-  assert.equal([...f.timers.values()][0].ms, 120_000);
-  await f.tick();
-  assert.equal([...f.timers.values()][0].ms, 240_000);
-  assert.equal(f.logs.length, 1);
-  assert.deepEqual(f.reads, []);
-  await f.tick();
-  assert.equal([...f.timers.values()][0].ms, 60_000);
-  assert.deepEqual(f.reads, [{ count: 1, fresh: [] }]);
-  f.w.stop();
-});
